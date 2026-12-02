@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         전자문서 링크 복사 + 붙임 번호 자동 부여
 // @namespace    http://tampermonkey.net/
-// @version      4.25
+// @version      4.26
 // @description  전자문서 링크/문서번호/본문 복사 + 결재경로 문서정보 + 접수 확인 바로가기 + 외부 수신문서 최소 링크 + 첨부파일 붙임 번호 자동 부여
 // @match        http://10.10.11.20/*
 // @grant        GM_setClipboard
@@ -140,11 +140,15 @@
     }
 
     function getBBSShareURL() {
-        const url = new URL(location.href);
-        url.searchParams.delete('_x');
-        url.searchParams.delete('K');
-        url.searchParams.delete('popup');
-        return url.toString();
+        const current = new URL(location.href);
+        const bmid = current.searchParams.get('BMID');
+        if (bmid) {
+            return `${current.origin}/servlet/HIServlet?SLET=bbs.BBSMtrlRead.java&BMID=${encodeURIComponent(bmid)}&popup=true&MET=LINK`;
+        }
+        current.searchParams.delete('_x');
+        current.searchParams.delete('K');
+        current.searchParams.delete('popup');
+        return current.toString();
     }
 
     function getHwpFieldText(fieldName) {
