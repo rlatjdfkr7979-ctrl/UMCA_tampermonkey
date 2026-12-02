@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nexacro 계정 행 복사 자동화
 // @namespace    http://tampermonkey.net/
-// @version      1.83
+// @version      1.88
 // @description  ds_acct 행 복사 + 초과근무 기안 자동화
 // @match        http://10.10.1.20:8080/umca/*
 // @grant        none
@@ -221,12 +221,17 @@
         await wait(500);
 
         const allData = [];
+        const masters = [];
 
         for (let r = 0; r < rowCount; r++) {
             const empNo   = masterDs.getColumn(r, "EMP_NO");
             const flnm    = masterDs.getColumn(r, "FLNM")      ?? "";
-            const totTm   = masterDs.getColumn(r, "TOT_TM")    ?? "";
+            const totTm   = masterDs.getColumn(r, "ADD_TM")    ?? "";
             const yyTotTm = masterDs.getColumn(r, "YY_TOT_TM") ?? "";
+            const jbgd    = masterDs.getColumn(r, "JBGD_CD")   ?? "";
+            if (!masters.some(m => m.empNo === empNo)) {
+                masters.push({ empNo, flnm, totTm, yyTotTm, jbgd });
+            }
 
             console.log(`  [${r + 1}/${rowCount}] ${flnm}(${empNo}) 이동 중...`);
 
@@ -246,20 +251,18 @@
             allData.push(...rows);
         }
 
-        const seen = new Set();
-        const deduped = allData.filter(row => {
-            const key = `${row._EMP_NO}|${row.OV_YMD}`;
-            if (seen.has(key)) return false;
-            seen.add(key);
-            return true;
-        });
+        // 같은 날 여러 건은 APLY_TM을 합산하므로 중복 제거하지 않음
+        console.log(`✅ 수집 완료: ${allData.length}건`);
 
-        console.log(`✅ 수집 완료: ${allData.length}건 → 중복제거 후 ${deduped.length}건`);
-
-        function fmtTime(t) {
-            if (!t || t === "0000") return "";
+        function toMinutes(t) {
+            if (!t || t === "0000") return 0;
             const s = String(t).padStart(4, "0");
-            return `${s.slice(0, 2)}:${s.slice(2, 4)}`;
+            return parseInt(s.slice(0, 2), 10) * 60 + parseInt(s.slice(2, 4), 10);
+        }
+
+        function fmtMinutes(m) {
+            if (!m) return "";
+            return `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
         }
 
         function fmtTm(t) {
@@ -311,34 +314,61 @@
             return chunks;
         }
 
-        const personMap = new Map();
-        for (const row of deduped) {
-            const key = row._EMP_NO;
-            if (!personMap.has(key)) {
-                personMap.set(key, {
-                    jbgd:    row.JBGD_CD      ?? "",
-                    flnm:    row._MASTER_FLNM ?? "",
-                    totTm:   fmtTm(row._TOT_TM),
-                    yyTotTm: fmtTm(row._YY_TOT_TM),
-                    days: {}
-                });
+        // 직급 코드(JBGD_CD) → 실제 직급명 (_dsg_grd_detailJBGD_CD_out: CODE/DATA)
+        const JBGD_DS_ID = "_dsg_grd_detailJBGD_CD_out";
+        const jbgdDs = findComp(form, JBGD_DS_ID, "Dataset")
+                    ?? (app[JBGD_DS_ID]?._type_name === "Dataset" ? app[JBGD_DS_ID] : null);
+        const jbgdMap = new Map();
+        if (jbgdDs) {
+            for (let i = 0; i < jbgdDs.getRowCount(); i++) {
+                jbgdMap.set(String(jbgdDs.getColumn(i, "CODE")), jbgdDs.getColumn(i, "DATA") ?? "");
             }
+        } else {
+            console.warn(`${JBGD_DS_ID} 를 찾을 수 없어 직급 코드를 그대로 사용합니다.`);
+        }
+        const jbgdName = code => (code === "" || code == null) ? "" : (jbgdMap.get(String(code)) ?? String(code));
+
+        // 상세 내역이 없는 사람도 표에 들어가도록 마스터 기준으로 먼저 생성
+        const personMap = new Map();
+        for (const m of masters) {
+            personMap.set(m.empNo, {
+                jbgd:    jbgdName(m.jbgd),
+                flnm:    m.flnm,
+                totTm:   fmtTm(m.totTm),
+                yyTotTm: fmtTm(m.yyTotTm) || "00:00",
+                days: {}
+            });
+        }
+        const dayMin = new Map(); // empNo → { day: 합계(분) }
+        for (const row of allData) {
+            const p = personMap.get(row._EMP_NO);
+            if (!p) continue;
+            if (!p.jbgd) p.jbgd = jbgdName(row.JBGD_CD);
             const day = parseInt(String(row.OV_YMD).slice(-2), 10);
             if (!Number.isNaN(day) && day >= 1 && day <= 31) {
-                personMap.get(key).days[day] = fmtTime(row.APLY_TM);
+                if (!dayMin.has(row._EMP_NO)) dayMin.set(row._EMP_NO, {});
+                const acc = dayMin.get(row._EMP_NO);
+                acc[day] = (acc[day] || 0) + toMinutes(row.APLY_TM);
             }
+        }
+        for (const [empNo, acc] of dayMin) {
+            const p = personMap.get(empNo);
+            for (const d of Object.keys(acc)) p.days[d] = fmtMinutes(acc[d]);
         }
 
         const allPersons = Array.from(personMap.values());
-        const mPersons   = allPersons.slice(0, 5);
-        const sPersons   = allPersons.slice(5);
+        // 전원을 S_DATA로 전송, M_DATA는 빈 블록
+        const mPersons   = [];
+        const sPersons   = allPersons;
 
         console.log(`👥 총 대상 인원: ${allPersons.length}`);
-        console.log("M 인원:", mPersons.map(v => `${v.flnm}(${v.totTm}/${v.yyTotTm})`));
         console.log("S 인원:", sPersons.map(v => `${v.flnm}(${v.totTm}/${v.yyTotTm})`));
 
         const M_DATA    = buildBlockM(mPersons);
         const rawChunks = buildChunksS(sPersons); // ★ 4096 기준 자동 분할
+        if (rawChunks.length > S_MAX_COLS) {
+            throw new Error(`S_DATA가 ${S_MAX_COLS}개 VALUE를 초과합니다. (${rawChunks.length}개 필요)`);
+        }
         const M_CNT     = "1";
         const S_CNT     = String(rawChunks.length); // ★ 실제 데이터 있는 VALUE 수
 
