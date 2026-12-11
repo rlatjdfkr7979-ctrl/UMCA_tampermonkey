@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         전자문서 링크 복사 + 붙임 번호 자동 부여
 // @namespace    http://tampermonkey.net/
-// @version      4.30
+// @version      4.31
 // @description  전자문서 링크/문서번호/본문 복사 + AI 일정 등록 프롬프트 복사 + 결재경로 문서정보 + 접수 확인 바로가기 + 외부 수신문서 최소 링크 + 첨부파일 붙임 번호 자동 부여 + 대용량 첨부 자동인증
 // @match        http://10.10.11.20/*
 // @match        https://extra.gdoc.go.kr/*
@@ -179,9 +179,37 @@
     }
 
     function getTitleText() {
-        return getHwpFieldText('제목').trim()
+        return getHwpFieldText('결재제목').trim()
+            || getHwpFieldText('제목').trim()
             || document.querySelector('header.doc_title .title')?.textContent?.trim()
             || '';
+    }
+
+    function getFullBodyText() {
+        try {
+            const hwp = win.editor('editor1').GetFeEditor().hwpCtrl;
+            const raw = (hwp.GetTextFile('TEXT', '') || '').replace(/\r\n/g, '\n');
+            if (!raw.trim()) return getBodyText();
+
+            let body = raw;
+            const title = getTitleText();
+            if (title) {
+                const titleIdx = body.indexOf(title);
+                if (titleIdx !== -1) body = body.slice(titleIdx + title.length);
+            }
+
+            const sender = getHwpFieldText('발신명의').trim();
+            if (sender) {
+                const escaped = sender.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const senderMatch = body.match(new RegExp(`\\n\\s*${escaped}\\s*(?:\\n|$)`));
+                if (senderMatch) body = body.slice(0, senderMatch.index);
+            }
+
+            const trimmed = body.trim();
+            return trimmed || getBodyText();
+        } catch (e) {
+            return getBodyText();
+        }
     }
 
     function buildAiCalendarPrompt(title, body, link) {
@@ -189,7 +217,7 @@
             '아래 문서 내용을 바탕으로 캘린더에 일정을 등록해줘.',
             '',
             '[등록 조건]',
-            '- 일정 날짜: 문서 내용에 나오는 마감일(제출기한/기한 등)을 기준으로 하루 종일(All-day) 일정으로 등록해줘.',
+            '- 일정 날짜: 문서 내용(표 포함)에 나오는 마감일(제출기한/기한 등)을 기준으로 하루 종일(All-day) 일정으로 등록해줘. (마감일이 여러 개인 경우 각 마감일별로 일정을 등록해줘.)',
             '- 일정 제목: 아래 [문서 제목]을 그대로 사용해줘.',
             '- 일정 내용(설명): 아래 [문서 본문]을 그대로 넣고, 가장 하단에 [문서 링크]를 포함해줘.',
             '',
@@ -999,7 +1027,7 @@
         aiCalBtn.style.cssText = btnBase + 'background:#00897b;';
         aiCalBtn.addEventListener('click', () => {
             const title = getTitleText();
-            const body = getBodyText().trim();
+            const body = getFullBodyText().trim();
             if (!title && !body) {
                 aiCalBtn.textContent = '❌ 내용 없음';
                 setTimeout(() => aiCalBtn.textContent = '📅 AI일정등록', 2000);
