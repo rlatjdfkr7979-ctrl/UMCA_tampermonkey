@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         전자문서 링크 복사 + 붙임 번호 자동 부여
 // @namespace    http://tampermonkey.net/
-// @version      4.28
-// @description  전자문서 링크/문서번호/본문 복사 + 결재경로 문서정보 + 접수 확인 바로가기 + 외부 수신문서 최소 링크 + 첨부파일 붙임 번호 자동 부여 + 대용량 첨부 자동인증
+// @version      4.29
+// @description  전자문서 링크/문서번호/본문 복사 + AI 일정 등록 프롬프트 복사 + 결재경로 문서정보 + 접수 확인 바로가기 + 외부 수신문서 최소 링크 + 첨부파일 붙임 번호 자동 부여 + 대용량 첨부 자동인증
 // @match        http://10.10.11.20/*
 // @match        https://extra.gdoc.go.kr/*
 // @grant        GM_setClipboard
@@ -176,6 +176,32 @@
 
     function getBodyText() {
         return getHwpFieldText('본문');
+    }
+
+    function getTitleText() {
+        return getHwpFieldText('제목').trim()
+            || document.querySelector('header.doc_title .title')?.textContent?.trim()
+            || '';
+    }
+
+    function buildAiCalendarPrompt(title, body, link) {
+        return [
+            '아래 문서 내용을 바탕으로 캘린더에 일정을 등록해줘.',
+            '',
+            '[등록 조건]',
+            '- 일정 날짜: 문서 내용에 나오는 마감일(제출기한/기한 등)을 기준으로 하루 종일(All-day) 일정으로 등록해줘.',
+            '- 일정 제목: 아래 [문서 제목]을 그대로 사용해줘.',
+            '- 일정 내용(설명): 아래 [문서 본문]을 그대로 넣고, 가장 하단에 [문서 링크]를 포함해줘.',
+            '',
+            '[문서 제목]',
+            title || '(제목 없음)',
+            '',
+            '[문서 본문]',
+            body || '(본문 없음)',
+            '',
+            '[문서 링크]',
+            link
+        ].join('\n');
     }
 
     const GDOC_AUTH_KEY = 'umca_gdoc_auth';
@@ -915,6 +941,25 @@
             setTimeout(() => bodyBtn.textContent = '📄 본문 복사', 2000);
         });
 
+        const aiCalBtn = document.createElement('button');
+        aiCalBtn.type = 'button';
+        aiCalBtn.textContent = '📅 AI일정등록';
+        aiCalBtn.style.cssText = btnBase + 'background:#00897b;';
+        aiCalBtn.addEventListener('click', () => {
+            const title = getTitleText();
+            const body = getBodyText().trim();
+            if (!title && !body) {
+                aiCalBtn.textContent = '❌ 내용 없음';
+                setTimeout(() => aiCalBtn.textContent = '📅 AI일정등록', 2000);
+                return;
+            }
+
+            const promptText = buildAiCalendarPrompt(title, body, getShareURL());
+            GM_setClipboard(promptText);
+            aiCalBtn.textContent = '✅ 복사됨!';
+            setTimeout(() => aiCalBtn.textContent = '📅 AI일정등록', 2000);
+        });
+
         const infoBtn = document.createElement('button');
         infoBtn.type = 'button';
         infoBtn.textContent = 'ℹ️ 문서정보';
@@ -925,11 +970,12 @@
         wrapper.appendChild(linkBtn);
         wrapper.appendChild(docBtn);
         wrapper.appendChild(bodyBtn);
+        wrapper.appendChild(aiCalBtn);
 
         // 메뉴 줄(공람/붙임문서/.../인쇄)의 기존 버튼 뒤에 같은 모양으로 이어 붙인다.
         // 메뉴가 그려지기 전에는 화면에 보이지 않게 두었다가, 그려지는 즉시 넣는다.
         function placeInMenu(slot) {
-            const colors = new Map([[infoBtn, '#37474f'], [linkBtn, '#1a6fd4'], [docBtn, '#2e7d32'], [bodyBtn, '#6a1b9a']]);
+            const colors = new Map([[infoBtn, '#37474f'], [linkBtn, '#1a6fd4'], [docBtn, '#2e7d32'], [bodyBtn, '#6a1b9a'], [aiCalBtn, '#00897b']]);
             colors.forEach((color, btn) => {
                 btn.className = 'btn';
                 btn.style.cssText = `background:${color};color:#fff;border-color:${color};`;
@@ -937,7 +983,7 @@
             // 기존 메뉴 줄 아래에 별도의 줄을 만들어 버튼을 둔다.
             slot.style.flexWrap = 'wrap';
             wrapper.style.cssText = 'display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;gap:4px;padding-top:8px;box-sizing:border-box;flex:0 0 100%;grid-column:1 / -1;width:100%;';
-            [infoBtn, linkBtn, docBtn, bodyBtn].forEach(btn => wrapper.appendChild(btn));
+            [infoBtn, linkBtn, docBtn, bodyBtn, aiCalBtn].forEach(btn => wrapper.appendChild(btn));
             slot.appendChild(wrapper);
         }
 
