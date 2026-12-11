@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         전자문서 링크 복사 + 붙임 번호 자동 부여
 // @namespace    http://tampermonkey.net/
-// @version      4.29
+// @version      4.30
 // @description  전자문서 링크/문서번호/본문 복사 + AI 일정 등록 프롬프트 복사 + 결재경로 문서정보 + 접수 확인 바로가기 + 외부 수신문서 최소 링크 + 첨부파일 붙임 번호 자동 부여 + 대용량 첨부 자동인증
 // @match        http://10.10.11.20/*
 // @match        https://extra.gdoc.go.kr/*
@@ -891,6 +891,57 @@
         document.body.appendChild(wrapper);
     }
 
+    function attachAiCalendarTooltip(targetBtn) {
+        let tooltip = null;
+
+        const showTooltip = () => {
+            if (!tooltip) {
+                tooltip = document.createElement('div');
+                tooltip.id = 'umca-ai-cal-tooltip';
+                tooltip.style.cssText = [
+                    'position:fixed',
+                    'z-index:10000',
+                    'max-width:320px',
+                    'padding:10px 12px',
+                    'border-radius:8px',
+                    'background:#1f2937',
+                    'color:#f9fafb',
+                    'font-size:12px',
+                    'line-height:1.5',
+                    'box-shadow:0 6px 18px rgba(0,0,0,0.28)',
+                    'pointer-events:none',
+                    'white-space:normal'
+                ].join(';');
+                tooltip.innerHTML = [
+                    '<div style="font-weight:700;margin-bottom:4px;color:#5eead4;">📅 AI 일정 등록 사용방법</div>',
+                    '<div>1. 클릭하면 문서 <b>제목·본문·링크</b>와 등록 요청이 복사됩니다.</div>',
+                    '<div>2. 캘린더 연동 AI에 그대로 <b>붙여넣기(Ctrl+V)</b> 하세요.</div>',
+                    '<div>3. 본문의 <b>마감일</b>을 기준으로 <b>하루 종일</b> 일정이 등록됩니다.</div>'
+                ].join('');
+                document.body.appendChild(tooltip);
+            }
+
+            const rect = targetBtn.getBoundingClientRect();
+            tooltip.style.display = 'block';
+            const tipRect = tooltip.getBoundingClientRect();
+            const left = Math.max(8, Math.min(rect.left, window.innerWidth - tipRect.width - 8));
+            const top = rect.bottom + 8 + tipRect.height > window.innerHeight
+                ? Math.max(8, rect.top - tipRect.height - 8)
+                : rect.bottom + 8;
+            tooltip.style.left = `${left}px`;
+            tooltip.style.top = `${top}px`;
+        };
+
+        const hideTooltip = () => {
+            if (tooltip) tooltip.style.display = 'none';
+        };
+
+        targetBtn.addEventListener('mouseenter', showTooltip);
+        targetBtn.addEventListener('mouseleave', hideTooltip);
+        targetBtn.addEventListener('focus', showTooltip);
+        targetBtn.addEventListener('blur', hideTooltip);
+    }
+
     function createCopyButton() {
         if (document.getElementById('docBtnWrapper')) return;
 
@@ -944,6 +995,7 @@
         const aiCalBtn = document.createElement('button');
         aiCalBtn.type = 'button';
         aiCalBtn.textContent = '📅 AI일정등록';
+        aiCalBtn.title = '클릭하여 AI 캘린더 등록용 프롬프트 복사 (AI에 붙여넣으면 마감일 기준 하루종일 일정 등록)';
         aiCalBtn.style.cssText = btnBase + 'background:#00897b;';
         aiCalBtn.addEventListener('click', () => {
             const title = getTitleText();
@@ -959,6 +1011,7 @@
             aiCalBtn.textContent = '✅ 복사됨!';
             setTimeout(() => aiCalBtn.textContent = '📅 AI일정등록', 2000);
         });
+        attachAiCalendarTooltip(aiCalBtn);
 
         const infoBtn = document.createElement('button');
         infoBtn.type = 'button';
