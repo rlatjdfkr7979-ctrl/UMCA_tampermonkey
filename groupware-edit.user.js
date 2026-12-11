@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         전자문서 링크 복사 + 붙임 번호 자동 부여
 // @namespace    http://tampermonkey.net/
-// @version      4.27
+// @version      4.28
 // @description  전자문서 링크/문서번호/본문 복사 + 결재경로 문서정보 + 접수 확인 바로가기 + 외부 수신문서 최소 링크 + 첨부파일 붙임 번호 자동 부여 + 대용량 첨부 자동인증
 // @match        http://10.10.11.20/*
 // @match        https://extra.gdoc.go.kr/*
@@ -9,6 +9,8 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_deleteValue
+// @grant        GM_xmlhttpRequest
+// @connect      extra.gdoc.go.kr
 // @grant        unsafeWindow
 // @run-at       document-start
 // @updateURL    https://raw.githubusercontent.com/rlatjdfkr7979-ctrl/UMCA_tampermonkey/main/groupware-edit.user.js
@@ -178,6 +180,7 @@
 
     const GDOC_AUTH_KEY = 'umca_gdoc_auth';
     const GDOC_AUTH_TTL_MS = 60 * 1000;
+    const GDOC_ORIGIN = 'https://extra.gdoc.go.kr';
 
     function findAllDeep(root, selector, result = []) {
         if (!root?.querySelectorAll) return result;
@@ -194,7 +197,337 @@
             || attaches.find(el => /\.html?$/i.test(el.name || el.fileExtension || ''));
     }
 
-    async function openBulkAttachWithAutoAuth(btn) {
+    function gmRequest(options) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                timeout: 30000,
+                ...options,
+                onload: res => {
+                    if (res.status >= 200 && res.status < 400) resolve(res);
+                    else reject(new Error(`HTTP ${res.status}`));
+                },
+                onerror: err => reject(new Error(err?.error || '네트워크 오류')),
+                ontimeout: () => reject(new Error('요청 시간 초과'))
+            });
+        });
+    }
+
+    function toFormBody(entries) {
+        const params = new URLSearchParams();
+        for (const [k, v] of entries) {
+            if (k) params.append(k, v ?? '');
+        }
+        return params.toString();
+    }
+
+    async function readHtmlAttachForm(attach) {
+        const blob = await attach.getBlob();
+        if (!blob) throw new Error('첨부파일 내용을 읽지 못했습니다.');
+
+        const html = await blob.text();
+        const parsed = new DOMParser().parseFromString(html, 'text/html');
+        const srcForm = parsed.querySelector('form[action]');
+        if (!srcForm) throw new Error('대용량 첨부 인증 폼을 찾지 못했습니다.');
+
+        const action = new URL(srcForm.getAttribute('action'), GDOC_ORIGIN).href;
+        const hiddenInputs = Array.from(srcForm.querySelectorAll('input[type="hidden"]'))
+            .map(inp => [inp.name, inp.value])
+            .filter(([name]) => Boolean(name));
+        return { action, hiddenInputs };
+    }
+
+    function openFormInNewTab(action, hiddenInputs, docNo) {
+        GM_setValue(GDOC_AUTH_KEY, JSON.stringify({ docNo, ts: Date.now() }));
+
+        const postForm = document.createElement('form');
+        postForm.method = 'POST';
+        postForm.action = action;
+        postForm.target = '_blank';
+        postForm.style.display = 'none';
+        for (const [name, value] of hiddenInputs) {
+            const inp = document.createElement('input');
+            inp.type = 'hidden';
+            inp.name = name;
+            inp.value = value;
+            postForm.appendChild(inp);
+        }
+        document.body.appendChild(postForm);
+        postForm.submit();
+        postForm.remove();
+    }
+
+    async function fetchBulkAttachList(attach, docNo) {
+        const { action, hiddenInputs } = await readHtmlAttachForm(attach);
+
+        // 1. 인증 페이지 HTML 로드 -> token 등 폼 필드 추출
+        const loginPageRes = await gmRequest({
+            method: 'POST',
+            url: action,
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+            data: toFormBody(hiddenInputs)
+        });
+        const loginDoc = new DOMParser().parseFromString(loginPageRes.responseText, 'text/html');
+        const logForm = loginDoc.getElementById('logForm') || loginDoc.querySelector('form');
+        if (!logForm) throw new Error('인증 폼(#logForm)을 찾지 못했습니다.');
+
+        const formEntries = Array.from(logForm.querySelectorAll('input[name]')).map(inp => [
+            inp.name,
+            inp.name === 'doc_create_no' ? docNo : inp.value
+        ]);
+
+        // 2. 문서생산번호 검증 요청
+        const checkRes = await gmRequest({
+            method: 'POST',
+            url: `${GDOC_ORIGIN}/certReceive/loginCheck.do`,
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                Accept: 'application/json'
+            },
+            data: toFormBody([...formEntries, ['fn_success', 'fn_loginCheck']])
+        });
+        const checkData = JSON.parse(checkRes.responseText);
+        if (!checkData?.resultMap?.actionUrl) {
+            throw new Error('문서생산번호 인증 정보 확인에 실패했습니다.');
+        }
+
+        // 3. 세션 로그인 완료
+        const secRes = await gmRequest({
+            method: 'POST',
+            url: new URL(checkData.resultMap.actionUrl, GDOC_ORIGIN).href,
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                Accept: 'application/json'
+            },
+            data: toFormBody([
+                ...formEntries,
+                ['j_username', checkData.resultMap.userId],
+                ['j_password', checkData.resultMap.userPw],
+                ['fn_success', 'fn_loginSuccess']
+            ])
+        });
+        const secData = JSON.parse(secRes.responseText);
+        if (secData?.loginCd !== 'S') {
+            throw new Error('문서생산번호가 일치하지 않아 인증에 실패했습니다.');
+        }
+
+        // 4. 다운로드 목록 페이지 조회 및 파싱
+        const listRes = await gmRequest({
+            method: 'GET',
+            url: `${GDOC_ORIGIN}/fileDownloadList/fileDownloadList.do`
+        });
+        const listDoc = new DOMParser().parseFromString(listRes.responseText, 'text/html');
+        const files = [];
+        listDoc.querySelectorAll('table tbody tr').forEach(tr => {
+            const form = tr.querySelector('form[action*="downAttrFile"]');
+            if (!form) return;
+            const tds = tr.querySelectorAll('td');
+            const fileUrl = form.querySelector('input[name="fileUrl"]')?.value || '';
+            const fileName = form.querySelector('input[name="fileName"]')?.value || tds[0]?.textContent.trim() || '첨부파일';
+            const fileSize = tds[1]?.textContent.trim() || '';
+            const downAction = new URL(form.getAttribute('action') || '/sepDocSend/downAttrFile.do', GDOC_ORIGIN).href;
+            if (fileUrl) files.push({ fileUrl, fileName, fileSize, action: downAction });
+        });
+
+        return { files, fallback: { action, hiddenInputs } };
+    }
+
+    async function downloadBulkAttachFile(file, btn) {
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '⏳ 0%';
+        try {
+            const res = await new Promise((resolve, reject) => {
+                GM_xmlhttpRequest({
+                    method: 'POST',
+                    url: file.action,
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+                    data: toFormBody([
+                        ['fileUrl', file.fileUrl],
+                        ['fileName', file.fileName]
+                    ]),
+                    responseType: 'blob',
+                    timeout: 5 * 60 * 1000,
+                    onprogress: e => {
+                        if (e.lengthComputable && e.total > 0) {
+                            btn.textContent = `⏳ ${Math.round((e.loaded / e.total) * 100)}%`;
+                        }
+                    },
+                    onload: r => {
+                        if (r.status >= 200 && r.status < 400 && r.response) resolve(r);
+                        else reject(new Error(`HTTP ${r.status}`));
+                    },
+                    onerror: err => reject(new Error(err?.error || '다운로드 오류')),
+                    ontimeout: () => reject(new Error('다운로드 시간 초과'))
+                });
+            });
+
+            const blobUrl = URL.createObjectURL(res.response);
+            const a = document.createElement('a');
+            a.href = blobUrl;
+            a.download = file.fileName;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+            btn.textContent = '✅ 완료';
+        } catch (err) {
+            console.error('[대용량 첨부 다운로드]', err);
+            btn.textContent = '❌ 실패';
+            setTimeout(() => { btn.textContent = origText; }, 2500);
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    function showBulkAttachDialog(attach, docNo) {
+        const existing = document.getElementById('umca-bulk-attach-dialog');
+        if (existing) existing.remove();
+
+        const dialog = document.createElement('dialog');
+        dialog.id = 'umca-bulk-attach-dialog';
+        dialog.setAttribute('aria-labelledby', 'umca-bulk-attach-title');
+
+        const style = document.createElement('style');
+        style.textContent = `
+            #umca-bulk-attach-dialog { box-sizing:border-box; width:min(680px,94vw); max-height:82vh;
+                padding:0; border:0; border-radius:12px; color:#243247; background:#fff;
+                box-shadow:0 12px 48px #0004; font:14px/1.6 sans-serif; overflow:auto; }
+            #umca-bulk-attach-dialog::backdrop { background:#0006; }
+            #umca-bulk-attach-dialog header { position:sticky; top:0; z-index:1; display:flex; align-items:center;
+                justify-content:space-between; gap:12px; padding:16px 22px; background:#fff; border-bottom:1px solid #e2e8f0; }
+            #umca-bulk-attach-dialog h2 { margin:0; font-size:18px; }
+            #umca-bulk-attach-dialog .actions { display:flex; gap:8px; }
+            #umca-bulk-attach-dialog button { padding:6px 14px; border:1px solid #cbd5e1;
+                border-radius:6px; background:#f8fafc; color:#243247; cursor:pointer; font:inherit; font-size:13px; }
+            #umca-bulk-attach-dialog button:hover:not(:disabled) { background:#edf3fa; }
+            #umca-bulk-attach-dialog button:disabled { opacity:0.6; cursor:default; }
+            #umca-bulk-attach-dialog button.primary { background:#d84315; border-color:#d84315; color:#fff; font-weight:600; }
+            #umca-bulk-attach-dialog button.primary:hover:not(:disabled) { background:#bf360c; }
+            #umca-bulk-attach-dialog .body { padding:16px 22px 22px; }
+            #umca-bulk-attach-dialog .meta { margin:0 0 12px; color:#64748b; font-size:13px; }
+            #umca-bulk-attach-dialog .file-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:8px; }
+            #umca-bulk-attach-dialog .file-item { display:flex; align-items:center; justify-content:space-between; gap:12px;
+                padding:10px 14px; border:1px solid #e2e8f0; border-radius:8px; background:#f8fafc; }
+            #umca-bulk-attach-dialog .file-info { min-width:0; flex:1; }
+            #umca-bulk-attach-dialog .file-name { font-weight:600; word-break:break-all; }
+            #umca-bulk-attach-dialog .file-size { font-size:12px; color:#64748b; }
+            #umca-bulk-attach-dialog .status { padding:24px 8px; text-align:center; color:#475569; }
+            #umca-bulk-attach-dialog .fallback { margin-top:14px; text-align:right; font-size:12px; color:#64748b; }
+            #umca-bulk-attach-dialog .fallback button { padding:4px 10px; font-size:12px; margin-left:6px; }
+        `;
+
+        const header = document.createElement('header');
+        const heading = document.createElement('h2');
+        heading.id = 'umca-bulk-attach-title';
+        heading.textContent = '📦 대용량 첨부파일 다운로드';
+
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        const allBtn = document.createElement('button');
+        allBtn.type = 'button';
+        allBtn.className = 'primary';
+        allBtn.textContent = '전체 다운로드';
+        allBtn.disabled = true;
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.textContent = '닫기';
+        closeBtn.addEventListener('click', () => dialog.close());
+        actions.append(allBtn, closeBtn);
+        header.append(heading, actions);
+
+        const body = document.createElement('div');
+        body.className = 'body';
+        const meta = document.createElement('p');
+        meta.className = 'meta';
+        meta.textContent = `문서번호: ${docNo}`;
+        const status = document.createElement('div');
+        status.className = 'status';
+        status.textContent = '⏳ 문서번호로 인증하고 다운로드 목록을 불러오는 중입니다...';
+        body.append(meta, status);
+
+        dialog.append(style, header, body);
+        dialog.addEventListener('click', e => { if (e.target === dialog) dialog.close(); });
+        dialog.addEventListener('close', () => dialog.remove());
+        document.body.appendChild(dialog);
+        dialog.showModal();
+
+        fetchBulkAttachList(attach, docNo)
+            .then(({ files, fallback }) => {
+                status.remove();
+                if (!files.length) {
+                    appendInfoMessage(body, '다운로드 가능한 별송파일이 없습니다.');
+                } else {
+                    const list = document.createElement('ul');
+                    list.className = 'file-list';
+                    const rowButtons = [];
+
+                    for (const file of files) {
+                        const li = document.createElement('li');
+                        li.className = 'file-item';
+
+                        const info = document.createElement('div');
+                        info.className = 'file-info';
+                        const nameEl = document.createElement('div');
+                        nameEl.className = 'file-name';
+                        nameEl.textContent = file.fileName;
+                        const sizeEl = document.createElement('div');
+                        sizeEl.className = 'file-size';
+                        sizeEl.textContent = file.fileSize || '';
+                        info.append(nameEl, sizeEl);
+
+                        const dlBtn = document.createElement('button');
+                        dlBtn.type = 'button';
+                        dlBtn.className = 'primary';
+                        dlBtn.textContent = '다운로드';
+                        dlBtn.addEventListener('click', () => downloadBulkAttachFile(file, dlBtn));
+
+                        rowButtons.push({ file, dlBtn });
+                        li.append(info, dlBtn);
+                        list.appendChild(li);
+                    }
+                    body.appendChild(list);
+
+                    allBtn.disabled = false;
+                    allBtn.addEventListener('click', async () => {
+                        allBtn.disabled = true;
+                        allBtn.textContent = '⏳ 다운로드 중...';
+                        for (const { file, dlBtn } of rowButtons) {
+                            await downloadBulkAttachFile(file, dlBtn);
+                        }
+                        allBtn.textContent = '✅ 전체 완료';
+                        allBtn.disabled = false;
+                    });
+                }
+
+                const fb = document.createElement('div');
+                fb.className = 'fallback';
+                fb.textContent = '목록이 보이지 않거나 직접 열어야 할 경우';
+                const fbBtn = document.createElement('button');
+                fbBtn.type = 'button';
+                fbBtn.textContent = '새 창으로 열기';
+                fbBtn.addEventListener('click', () => openFormInNewTab(fallback.action, fallback.hiddenInputs, docNo));
+                fb.appendChild(fbBtn);
+                body.appendChild(fb);
+            })
+            .catch(async err => {
+                console.error('[대용량 첨부 자동인증]', err);
+                status.textContent = `❌ 목록을 불러오지 못했습니다: ${err.message}`;
+                try {
+                    const { action, hiddenInputs } = await readHtmlAttachForm(attach);
+                    const fb = document.createElement('div');
+                    fb.className = 'fallback';
+                    const fbBtn = document.createElement('button');
+                    fbBtn.type = 'button';
+                    fbBtn.textContent = '새 창으로 인증 열기';
+                    fbBtn.addEventListener('click', () => openFormInNewTab(action, hiddenInputs, docNo));
+                    fb.appendChild(fbBtn);
+                    body.appendChild(fb);
+                } catch (e) {}
+            });
+    }
+
+    function openBulkAttachWithAutoAuth(btn) {
         const origLabel = '📦 대용량 첨부';
         const resetLater = (label) => {
             btn.textContent = label;
@@ -213,44 +546,7 @@
             return;
         }
 
-        btn.textContent = '⏳ 여는 중...';
-        try {
-            const blob = await attach.getBlob();
-            if (!blob) throw new Error('첨부파일 내용을 읽지 못했습니다.');
-
-            const html = await blob.text();
-            const parsed = new DOMParser().parseFromString(html, 'text/html');
-            const srcForm = parsed.querySelector('form[action]');
-            if (!srcForm) throw new Error('대용량 첨부 인증 폼을 찾지 못했습니다.');
-
-            const action = srcForm.getAttribute('action');
-            const hiddenInputs = Array.from(srcForm.querySelectorAll('input[type="hidden"]'))
-                .map(inp => ({ name: inp.name, value: inp.value }))
-                .filter(inp => inp.name);
-
-            GM_setValue(GDOC_AUTH_KEY, JSON.stringify({ docNo, ts: Date.now() }));
-
-            const postForm = document.createElement('form');
-            postForm.method = 'POST';
-            postForm.action = action;
-            postForm.target = '_blank';
-            postForm.style.display = 'none';
-            for (const { name, value } of hiddenInputs) {
-                const inp = document.createElement('input');
-                inp.type = 'hidden';
-                inp.name = name;
-                inp.value = value;
-                postForm.appendChild(inp);
-            }
-            document.body.appendChild(postForm);
-            postForm.submit();
-            postForm.remove();
-
-            resetLater('✅ 인증창 열림');
-        } catch (err) {
-            console.error('[대용량 첨부 자동인증]', err);
-            resetLater('❌ 열기 실패');
-        }
+        showBulkAttachDialog(attach, docNo);
     }
 
     function appendInfoMessage(container, message) {
